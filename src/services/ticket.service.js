@@ -49,6 +49,10 @@ export async function getTicketRecord(database, ticketId) {
 }
 
 export async function createTicket(user, input) {
+  if (isAdmin(user)) {
+    throw new AppError(403, 'Only users can create support tickets')
+  }
+
   return withTransaction(async (client) => {
     const result = await client.query(
       `INSERT INTO tickets (created_by, title, description, category, priority)
@@ -203,6 +207,7 @@ export async function listAssignableUsers(user, ticketId) {
   const result = await pool.query(
     `SELECT id, name, role
      FROM users
+     WHERE role = 'admin'
      ORDER BY name, id`,
   )
 
@@ -236,6 +241,20 @@ export async function assignTicket(user, ticketId, assignedTo) {
     }
 
     const existingTicket = existingResult.rows[0]
+    const newAssigneeResult = assignedTo
+      ? await client.query(
+          'SELECT name, role FROM users WHERE id = $1',
+          [assignedTo],
+        )
+      : null
+
+    if (assignedTo && newAssigneeResult.rowCount === 0) {
+      throw new AppError(404, 'Assignee not found')
+    }
+    if (assignedTo && newAssigneeResult.rows[0].role !== 'admin') {
+      throw new AppError(400, 'Tickets can only be assigned to admins')
+    }
+
     if (existingTicket.assigned_to === assignedTo) {
       return getTicketRecord(client, ticketId)
     }
@@ -246,16 +265,6 @@ export async function assignTicket(user, ticketId, assignedTo) {
           [existingTicket.assigned_to],
         )
       : null
-    const newAssigneeResult = assignedTo
-      ? await client.query(
-          'SELECT name FROM users WHERE id = $1',
-          [assignedTo],
-        )
-      : null
-
-    if (assignedTo && newAssigneeResult.rowCount === 0) {
-      throw new AppError(404, 'Assignee not found')
-    }
 
     await client.query(
       `UPDATE tickets
@@ -357,14 +366,14 @@ export async function deleteTicket(user, ticketId) {
   return withTransaction(async (client) => {
     const existingResult = isAdmin(user)
       ? await client.query(
-          `SELECT status
+          `SELECT id
            FROM tickets
            WHERE id = $1
            FOR UPDATE`,
           [ticketId],
         )
       : await client.query(
-          `SELECT status
+          `SELECT id
            FROM tickets
            WHERE id = $1 AND created_by = $2
            FOR UPDATE`,
@@ -375,16 +384,12 @@ export async function deleteTicket(user, ticketId) {
       throw notFoundError()
     }
 
-    if (!isAdmin(user) && existingResult.rows[0].status !== 'open') {
-      throw new AppError(409, 'Only open tickets can be deleted by their owner')
-    }
-
     if (isAdmin(user)) {
       await client.query('DELETE FROM tickets WHERE id = $1', [ticketId])
     } else {
       await client.query(
         `DELETE FROM tickets
-         WHERE id = $1 AND created_by = $2 AND status = 'open'`,
+         WHERE id = $1 AND created_by = $2`,
         [ticketId, user.id],
       )
     }
