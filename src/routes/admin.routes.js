@@ -11,17 +11,21 @@ import validateBody from '../middleware/validate-body.js'
 import validateQuery from '../middleware/validate-query.js'
 import validateTicketId from '../middleware/validate-ticket-id.js'
 import {
+  adminTicketListQuerySchema,
   updateTicketPrioritySchema,
   updateTicketStatusSchema,
 } from '../validators/admin-ticket.schemas.js'
-import { ticketListQuerySchema } from '../validators/ticket.schemas.js'
 
 const adminRouter = Router()
 
 adminRouter.use(authenticate, authorizeAdmin)
 adminRouter.param('id', validateTicketId)
 
-adminRouter.get('/tickets', validateQuery(ticketListQuerySchema), listTickets)
+adminRouter.get(
+  '/tickets',
+  validateQuery(adminTicketListQuerySchema),
+  listTickets,
+)
 adminRouter.patch(
   '/tickets/:id/status',
   validateBody(updateTicketStatusSchema),

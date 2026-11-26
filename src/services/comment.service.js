@@ -5,15 +5,18 @@ import { pool } from '../config/db.js'
 import { getTicket } from './ticket.service.js'
 
 const COMMENT_COLUMNS =
+  'c.id, c.ticket_id, c.author_user_id, c.body AS content, u.name AS author_name, c.created_at'
+const COMMENT_RETURNING_COLUMNS =
   'id, ticket_id, author_user_id, body AS content, created_at'
 
 export async function listTicketComments(user, ticketId) {
   await getTicket(user, ticketId)
   const result = await pool.query(
     `SELECT ${COMMENT_COLUMNS}
-     FROM comments
-     WHERE ticket_id = $1
-     ORDER BY created_at ASC, id ASC`,
+     FROM comments c
+     LEFT JOIN users u ON u.id = c.author_user_id
+     WHERE c.ticket_id = $1
+     ORDER BY c.created_at ASC, c.id ASC`,
     [ticketId],
   )
 
@@ -21,7 +24,7 @@ export async function listTicketComments(user, ticketId) {
 }
 
 export async function createTicketComment(user, ticketId, content) {
-  const comment = await withTransaction(async (client) => {
+  return withTransaction(async (client) => {
     const ticketResult =
       user.role === 'admin'
         ? await client.query(
@@ -46,21 +49,21 @@ export async function createTicketComment(user, ticketId, content) {
     const result = await client.query(
       `INSERT INTO comments (ticket_id, author_user_id, body)
        VALUES ($1, $2, $3)
-       RETURNING ${COMMENT_COLUMNS}`,
+       RETURNING ${COMMENT_RETURNING_COLUMNS}`,
       [ticketId, user.id, content],
     )
 
-    return result.rows[0]
-  })
+    const comment = { ...result.rows[0], author_name: user.name }
+    await emitTicketEvent(ticketEventTypes.COMMENT_ADDED, {
+      transactionClient: client,
+      ticketId,
+      actorId: user.id,
+      metadata: {
+        commentId: comment.id,
+        content: comment.content,
+      },
+    })
 
-  await emitTicketEvent(ticketEventTypes.COMMENT_ADDED, {
-    ticketId,
-    actorId: user.id,
-    metadata: {
-      commentId: comment.id,
-      content: comment.content,
-    },
+    return comment
   })
-
-  return comment
 }

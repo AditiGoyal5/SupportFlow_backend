@@ -25,15 +25,7 @@ export const userTicketPatchSchema = z
     message: 'Provide at least one field to update',
   })
 
-export const adminTicketPatchSchema = z
-  .object({
-    status: z.enum(ticketStatuses).optional(),
-    priority: z.enum(ticketPriorities).optional(),
-  })
-  .strict()
-  .refine((value) => Object.keys(value).length > 0, {
-    message: 'Provide at least one management field to update',
-  })
+export const adminTicketPatchSchema = userTicketPatchSchema
 
 export const ticketListQuerySchema = z
   .object({
@@ -41,6 +33,7 @@ export const ticketListQuerySchema = z
     limit: z.coerce.number().int().min(1).max(100).default(20),
     status: z.enum(ticketStatuses).optional(),
     priority: z.enum(ticketPriorities).optional(),
+    category: categorySchema.optional(),
     search: z.string().trim().min(1).max(100).optional(),
   })
   .strict()

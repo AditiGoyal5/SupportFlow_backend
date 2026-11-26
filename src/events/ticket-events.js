@@ -11,9 +11,11 @@ export const ticketEventTypes = Object.freeze({
 })
 
 const ticketEventEmitter = new EventEmitter()
+let listenersInitialized = false
 
 async function persistActivityLog(event) {
-  await pool.query(
+  const database = event.transactionClient ?? pool
+  await database.query(
     `INSERT INTO activity_logs
        (ticket_id, actor_user_id, event_type, details, created_at)
      VALUES ($1, $2, $3, $4::jsonb, $5)`,
@@ -27,13 +29,21 @@ async function persistActivityLog(event) {
   )
 }
 
-for (const eventName of Object.values(ticketEventTypes)) {
-  ticketEventEmitter.on(eventName, (event, complete) => {
-    persistActivityLog(event).then(
-      () => complete(),
-      (error) => complete(error),
-    )
-  })
+export function initializeTicketEvents() {
+  if (listenersInitialized) {
+    return
+  }
+
+  for (const eventName of Object.values(ticketEventTypes)) {
+    ticketEventEmitter.on(eventName, (event, complete) => {
+      persistActivityLog(event).then(
+        () => complete(),
+        (error) => complete(error),
+      )
+    })
+  }
+
+  listenersInitialized = true
 }
 
 export function emitTicketEvent(name, event) {
@@ -41,11 +51,13 @@ export function emitTicketEvent(name, event) {
     return Promise.reject(new Error(`Unknown ticket event: ${name}`))
   }
 
+  initializeTicketEvents()
+  const { transactionClient, ...eventData } = event
   const payload = {
-    ...event,
+    ...eventData,
     name,
     timestamp: new Date().toISOString(),
-    metadata: event.metadata ?? {},
+    metadata: eventData.metadata ?? {},
   }
 
   return new Promise((resolve, reject) => {
@@ -68,9 +80,17 @@ export function emitTicketEvent(name, event) {
       resolve(payload)
     }
 
-    const emitted = ticketEventEmitter.emit(name, payload, complete)
-    if (!emitted) {
-      complete(new Error(`No activity listener registered for ${name}`))
+    try {
+      const emitted = ticketEventEmitter.emit(
+        name,
+        { ...payload, transactionClient },
+        complete,
+      )
+      if (!emitted) {
+        complete(new Error(`No activity listener registered for ${name}`))
+      }
+    } catch (error) {
+      complete(error)
     }
   })
 }

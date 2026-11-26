@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
+import jwt from 'jsonwebtoken'
 import app from '../src/app.js'
+import { env } from '../src/config/env.js'
 import { pool } from '../src/config/db.js'
 import { createAccessToken } from '../src/utils/jwt.js'
 
@@ -139,12 +141,18 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
   assert.deepEqual(ownerList.body.tickets.map((ticket) => ticket.id), [ownerTicket.id])
 
   const adminList = await request(
-    '/api/tickets?status=open&priority=high&search=Billing&page=1&limit=1',
+    '/api/tickets?status=open&priority=high&category=billing&search=invoice%20total&page=1&limit=1',
     { token: adminToken },
   )
   assert.equal(adminList.response.status, 200)
   assert.equal(adminList.body.pagination.total, 1)
   assert.equal(adminList.body.tickets[0].id, otherTicket.id)
+
+  const userScopedList = await request(
+    `/api/tickets?user_id=${testUsers[1].id}`,
+    { token: ownerToken },
+  )
+  assert.equal(userScopedList.response.status, 400)
 
   const invalidFilter = await request('/api/tickets?status=unknown', {
     token: adminToken,
@@ -165,6 +173,16 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
     token: otherToken,
   })
   assert.equal(otherCannotReadOwnerTicket.response.status, 404)
+
+  const otherCannotEditOwnerTicket = await request(
+    `/api/tickets/${ownerTicket.id}`,
+    {
+      method: 'PATCH',
+      token: otherToken,
+      body: { title: 'Unauthorized edit attempt' },
+    },
+  )
+  assert.equal(otherCannotEditOwnerTicket.response.status, 404)
 
   const adminCanReadOtherTicket = await request(`/api/tickets/${otherTicket.id}`, {
     token: adminToken,
@@ -187,21 +205,53 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
   })
   assert.equal(ownerCannotChangePriority.response.status, 400)
 
-  const adminCannotEditDescription = await request(`/api/tickets/${ownerTicket.id}`, {
+  const ownerCannotChangeStatus = await request(`/api/tickets/${ownerTicket.id}`, {
+    method: 'PATCH',
+    token: ownerToken,
+    body: { status: 'resolved' },
+  })
+  assert.equal(ownerCannotChangeStatus.response.status, 400)
+
+  const adminCanEditDescription = await request(`/api/tickets/${ownerTicket.id}`, {
     method: 'PATCH',
     token: adminToken,
     body: { description: 'Admin edits are limited to management fields.' },
   })
-  assert.equal(adminCannotEditDescription.response.status, 400)
+  assert.equal(adminCanEditDescription.response.status, 200)
+  assert.equal(
+    adminCanEditDescription.body.ticket.description,
+    'Admin edits are limited to management fields.',
+  )
 
-  const adminPatch = await request(`/api/tickets/${ownerTicket.id}`, {
-    method: 'PATCH',
-    token: adminToken,
-    body: { status: 'resolved', priority: 'urgent' },
-  })
-  assert.equal(adminPatch.response.status, 200)
-  assert.equal(adminPatch.body.ticket.status, 'resolved')
-  assert.equal(adminPatch.body.ticket.priority, 'urgent')
+  const adminCannotBypassManagementRoutes = await request(
+    `/api/tickets/${ownerTicket.id}`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { status: 'resolved', priority: 'urgent' },
+    },
+  )
+  assert.equal(adminCannotBypassManagementRoutes.response.status, 400)
+
+  const adminStatusUpdate = await request(
+    `/api/admin/tickets/${ownerTicket.id}/status`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { status: 'resolved' },
+    },
+  )
+  assert.equal(adminStatusUpdate.response.status, 200)
+
+  const adminPriorityUpdate = await request(
+    `/api/admin/tickets/${ownerTicket.id}/priority`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { priority: 'urgent' },
+    },
+  )
+  assert.equal(adminPriorityUpdate.response.status, 200)
 
   const ownerCannotEditResolvedTicket = await request(`/api/tickets/${ownerTicket.id}`, {
     method: 'PATCH',
@@ -217,7 +267,7 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
   assert.equal(ownerCannotDeleteResolvedTicket.response.status, 409)
 
   const events = await pool.query(
-    `SELECT event_type
+    `SELECT event_type, details
      FROM activity_logs
      WHERE ticket_id = $1`,
     [ownerTicket.id],
@@ -231,6 +281,34 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
       'ticket.resolved',
     ]),
   )
+  const createdEvent = events.rows.find(
+    (event) => event.event_type === 'ticket.created',
+  )
+  assert.deepEqual(createdEvent.details, {
+    title: ownerTicket.title,
+    category: ownerTicket.category,
+    priority: ownerTicket.priority,
+  })
+  const detailsUpdateEvent = events.rows.find(
+    (event) =>
+      event.event_type === 'ticket.updated' &&
+      event.details.changedFields.includes('title'),
+  )
+  assert.ok(detailsUpdateEvent)
+  const statusEvent = events.rows.find(
+    (event) => event.event_type === 'ticket.status_changed',
+  )
+  assert.deepEqual(statusEvent.details, {
+    oldStatus: 'open',
+    newStatus: 'resolved',
+  })
+  const priorityEvent = events.rows.find(
+    (event) =>
+      event.event_type === 'ticket.updated' &&
+      event.details.changedFields.includes('priority'),
+  )
+  assert.equal(priorityEvent.details.oldPriority, 'medium')
+  assert.equal(priorityEvent.details.newPriority, 'urgent')
 
   const ownerDeleteTicketResponse = await request('/api/tickets', {
     method: 'POST',
@@ -257,17 +335,29 @@ test('ticket endpoints enforce ownership, role rules, filters, and activity hist
     token: ownerToken,
   })
   assert.equal(deletedTicket.response.status, 404)
+
+  const adminDelete = await request(`/api/tickets/${ownerTicket.id}`, {
+    method: 'DELETE',
+    token: adminToken,
+  })
+  assert.equal(adminDelete.response.status, 204)
+
+  const adminDeletedTicket = await request(`/api/tickets/${ownerTicket.id}`, {
+    token: adminToken,
+  })
+  assert.equal(adminDeletedTicket.response.status, 404)
 })
 
 test('admin ticket APIs require an admin JWT and update only the requested field', async () => {
   const [ownerToken, userToken, adminToken] = tokens
 
+  const marker = randomUUID()
   const created = await request('/api/tickets', {
     method: 'POST',
     token: ownerToken,
     body: {
       title: 'Admin API marker ticket',
-      description: 'Verify status and priority updates are independent.',
+      description: `Verify status and priority updates are independent: ${marker}`,
       category: 'technical',
       priority: 'low',
     },
@@ -275,6 +365,20 @@ test('admin ticket APIs require an admin JWT and update only the requested field
   assert.equal(created.response.status, 201)
   const ticket = created.body.ticket
   createdTicketIds.push(ticket.id)
+
+  const secondCreated = await request('/api/tickets', {
+    method: 'POST',
+    token: userToken,
+    body: {
+      title: 'Second admin sorting marker',
+      description: `Also verify admin sorting: ${marker}`,
+      category: 'technical',
+      priority: 'urgent',
+    },
+  })
+  assert.equal(secondCreated.response.status, 201)
+  const secondTicket = secondCreated.body.ticket
+  createdTicketIds.push(secondTicket.id)
 
   const noToken = await request('/api/admin/tickets')
   assert.equal(noToken.response.status, 401)
@@ -310,6 +414,13 @@ test('admin ticket APIs require an admin JWT and update only the requested field
   assert.equal(badStatusBody.response.status, 400)
   assert.equal(badPriority.response.status, 400)
 
+  const activityCountBeforeUpdates = await pool.query(
+    `SELECT COUNT(*)::int AS total
+     FROM activity_logs
+     WHERE ticket_id = ANY($1::uuid[])`,
+    [[ticket.id, secondTicket.id]],
+  )
+
   const statusUpdate = await request(`/api/admin/tickets/${ticket.id}/status`, {
     method: 'PATCH',
     token: adminToken,
@@ -321,6 +432,20 @@ test('admin ticket APIs require an admin JWT and update only the requested field
   assert.equal(statusUpdate.body.ticket.title, ticket.title)
   assert.equal(statusUpdate.body.ticket.description, ticket.description)
 
+  const unchangedStatusUpdate = await request(
+    `/api/admin/tickets/${ticket.id}/status`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { status: 'in_progress' },
+    },
+  )
+  assert.equal(unchangedStatusUpdate.response.status, 200)
+  assert.equal(
+    unchangedStatusUpdate.body.ticket.updated_at,
+    statusUpdate.body.ticket.updated_at,
+  )
+
   const priorityUpdate = await request(
     `/api/admin/tickets/${ticket.id}/priority`,
     { method: 'PATCH', token: adminToken, body: { priority: 'high' } },
@@ -331,13 +456,122 @@ test('admin ticket APIs require an admin JWT and update only the requested field
   assert.equal(priorityUpdate.body.ticket.title, ticket.title)
   assert.equal(priorityUpdate.body.ticket.description, ticket.description)
 
+  const unchangedPriorityUpdate = await request(
+    `/api/admin/tickets/${ticket.id}/priority`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { priority: 'high' },
+    },
+  )
+  assert.equal(unchangedPriorityUpdate.response.status, 200)
+  assert.equal(
+    unchangedPriorityUpdate.body.ticket.updated_at,
+    priorityUpdate.body.ticket.updated_at,
+  )
+
+  const activityCountAfterUpdates = await pool.query(
+    `SELECT COUNT(*)::int AS total
+     FROM activity_logs
+     WHERE ticket_id = ANY($1::uuid[])`,
+    [[ticket.id, secondTicket.id]],
+  )
+  assert.equal(
+    activityCountAfterUpdates.rows[0].total,
+    activityCountBeforeUpdates.rows[0].total + 2,
+  )
+
+  const allAdminTickets = await request('/api/admin/tickets?limit=100', {
+    token: adminToken,
+  })
+  assert.equal(allAdminTickets.response.status, 200)
+  const allAdminTicketIds = new Set(
+    allAdminTickets.body.tickets.map((item) => item.id),
+  )
+  assert.equal(allAdminTicketIds.has(ticket.id), true)
+  assert.equal(allAdminTicketIds.has(secondTicket.id), true)
+
   const adminList = await request(
-    '/api/admin/tickets?status=in_progress&priority=high&search=Admin%20API&page=1&limit=1',
+    `/api/admin/tickets?status=in_progress&priority=high&category=technical&search=${marker}&page=1&limit=1&sortBy=updated_at&sortOrder=desc`,
     { token: adminToken },
   )
   assert.equal(adminList.response.status, 200)
   assert.equal(adminList.body.pagination.total, 1)
+  assert.equal(adminList.body.pagination.page, 1)
+  assert.equal(adminList.body.pagination.limit, 1)
+  assert.equal(adminList.body.pagination.totalPages, 1)
   assert.equal(adminList.body.tickets[0].id, ticket.id)
+  assert.equal(adminList.body.tickets[0].creator_name, testUsers[0].name)
+  assert.equal(adminList.body.tickets[0].creator_email, testUsers[0].email)
+
+  const sortedByPriority = await request(
+    `/api/admin/tickets?category=technical&search=${marker}&page=1&limit=10&sortBy=priority&sortOrder=asc`,
+    { token: adminToken },
+  )
+  assert.equal(sortedByPriority.response.status, 200)
+  assert.equal(sortedByPriority.body.pagination.total, 2)
+  assert.deepEqual(
+    sortedByPriority.body.tickets.map((item) => item.id),
+    [ticket.id, secondTicket.id],
+  )
+
+  const sortedByCreatedAt = await request(
+    `/api/admin/tickets?category=technical&search=${marker}&page=1&limit=10&sortBy=created_at&sortOrder=asc`,
+    { token: adminToken },
+  )
+  assert.equal(sortedByCreatedAt.response.status, 200)
+
+  const invalidSortField = await request(
+    `/api/admin/tickets?sortBy=priority%20DESC`,
+    { token: adminToken },
+  )
+  const invalidSortOrder = await request(
+    '/api/admin/tickets?sortOrder=sideways',
+    { token: adminToken },
+  )
+  assert.equal(invalidSortField.response.status, 400)
+  assert.equal(invalidSortOrder.response.status, 400)
+
+  const statusOnlyFilter = await request(
+    `/api/admin/tickets?status=in_progress&search=${marker}`,
+    { token: adminToken },
+  )
+  const priorityOnlyFilter = await request(
+    `/api/admin/tickets?priority=high&search=${marker}`,
+    { token: adminToken },
+  )
+  assert.equal(statusOnlyFilter.response.status, 200)
+  assert.deepEqual(
+    statusOnlyFilter.body.tickets.map((item) => item.id),
+    [ticket.id],
+  )
+  assert.equal(priorityOnlyFilter.response.status, 200)
+  assert.deepEqual(
+    priorityOnlyFilter.body.tickets.map((item) => item.id),
+    [ticket.id],
+  )
+
+  const injectionSearch = await request(
+    `/api/admin/tickets?search=${encodeURIComponent("' OR 1=1 --")}`,
+    { token: adminToken },
+  )
+  assert.equal(injectionSearch.response.status, 200)
+  assert.equal(
+    injectionSearch.body.tickets.some(
+      (item) => item.id === ticket.id || item.id === secondTicket.id,
+    ),
+    false,
+  )
+
+  const invalidTicketId = await request(
+    '/api/admin/tickets/not-a-uuid/status',
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { status: 'closed' },
+    },
+  )
+  assert.equal(invalidTicketId.response.status, 400)
 
   const statsResponse = await request('/api/admin/dashboard/stats', {
     token: adminToken,
@@ -354,6 +588,11 @@ test('admin ticket APIs require an admin JWT and update only the requested field
       stats.priority.medium +
       stats.priority.high +
       stats.priority.urgent,
+  )
+  assert.equal(stats.resolved_total, stats.resolved)
+  assert.equal(
+    stats.open_and_in_progress_total,
+    stats.open + stats.in_progress,
   )
   assert.ok(stats.total >= 1)
 
@@ -411,6 +650,8 @@ test('comments and activity are ticket-scoped and persist comment.added events',
   assert.equal(ownerComment.response.status, 201)
   assert.equal(ownerComment.body.comment.content, 'I can reproduce this issue.')
   assert.equal(ownerComment.body.comment.author_user_id, testUsers[0].id)
+  assert.equal(ownerComment.body.comment.author_name, testUsers[0].name)
+  assert.ok(ownerComment.body.comment.created_at)
 
   const otherCannotReadComments = await request(
     `/api/tickets/${ticket.id}/comments`,
@@ -436,12 +677,20 @@ test('comments and activity are ticket-scoped and persist comment.added events',
   })
   assert.equal(adminComment.response.status, 201)
   assert.equal(adminComment.body.comment.author_user_id, testUsers[2].id)
+  assert.equal(adminComment.body.comment.author_name, testUsers[2].name)
 
   const adminComments = await request(`/api/tickets/${ticket.id}/comments`, {
     token: adminToken,
   })
   assert.equal(adminComments.response.status, 200)
   assert.equal(adminComments.body.comments.length, 2)
+  assert.ok(
+    new Date(adminComments.body.comments[0].created_at) <=
+      new Date(adminComments.body.comments[1].created_at),
+  )
+  assert.ok(
+    adminComments.body.comments.every((comment) => comment.author_name),
+  )
 
   const activityResponse = await request(`/api/tickets/${ticket.id}/activity`, {
     token: ownerToken,
@@ -454,6 +703,8 @@ test('comments and activity are ticket-scoped and persist comment.added events',
   )
   assert.equal(activities[0].ticket_id, ticket.id)
   assert.equal(activities[0].actor_id, testUsers[0].id)
+  assert.equal(activities[0].actor_name, testUsers[0].name)
+  assert.ok(activities[0].created_at)
   assert.ok(activities[0].timestamp)
   assert.equal(activities[1].metadata.commentId, ownerComment.body.comment.id)
   assert.equal(activities[1].metadata.content, 'I can reproduce this issue.')
@@ -462,4 +713,80 @@ test('comments and activity are ticket-scoped and persist comment.added events',
     new Set(activities.map((activity) => activity.id)).size,
     activities.length,
   )
+
+  const adminActivityResponse = await request(
+    `/api/tickets/${ticket.id}/activity`,
+    { token: adminToken },
+  )
+  assert.equal(adminActivityResponse.response.status, 200)
+  assert.deepEqual(
+    adminActivityResponse.body.activities.map((activity) => activity.id),
+    activities.map((activity) => activity.id),
+  )
+})
+
+test('ticket APIs reject invalid fields and missing, malformed, or expired JWTs', async () => {
+  const [ownerToken] = tokens
+  const expiredToken = jwt.sign(
+    { role: 'user' },
+    env.JWT_SECRET,
+    {
+      algorithm: 'HS256',
+      subject: testUsers[0].id,
+      expiresIn: -1,
+    },
+  )
+
+  const missingToken = await request('/api/tickets')
+  const malformedToken = await request('/api/tickets', {
+    token: 'not-a-valid-jwt',
+  })
+  const expired = await request('/api/tickets', { token: expiredToken })
+  assert.equal(missingToken.response.status, 401)
+  assert.equal(malformedToken.response.status, 401)
+  assert.equal(expired.response.status, 401)
+
+  const emptyTitle = await request('/api/tickets', {
+    method: 'POST',
+    token: ownerToken,
+    body: { title: '   ', description: 'A non-empty description.' },
+  })
+  const emptyDescription = await request('/api/tickets', {
+    method: 'POST',
+    token: ownerToken,
+    body: { title: 'A non-empty title', description: '   ' },
+  })
+  const invalidPriority = await request('/api/tickets', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      title: 'Invalid priority test',
+      description: 'Priority must be one of the supported values.',
+      priority: 'critical',
+    },
+  })
+  assert.equal(emptyTitle.response.status, 400)
+  assert.equal(emptyDescription.response.status, 400)
+  assert.equal(invalidPriority.response.status, 400)
+
+  const created = await request('/api/tickets', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      title: 'Invalid status validation test',
+      description: 'Admin status endpoint rejects unsupported values.',
+    },
+  })
+  assert.equal(created.response.status, 201)
+  createdTicketIds.push(created.body.ticket.id)
+
+  const invalidStatus = await request(
+    `/api/admin/tickets/${created.body.ticket.id}/status`,
+    {
+      method: 'PATCH',
+      token: tokens[2],
+      body: { status: 'pending' },
+    },
+  )
+  assert.equal(invalidStatus.response.status, 400)
 })

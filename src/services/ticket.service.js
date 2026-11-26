@@ -5,13 +5,22 @@ import { pool } from '../config/db.js'
 
 const TICKET_COLUMNS =
   'id, user_id, title, description, category, priority, status, created_at, updated_at'
+const LIST_TICKET_COLUMNS =
+  't.id, t.user_id, t.title, t.description, t.category, t.priority, t.status, t.created_at, t.updated_at'
+const LIST_SORT_COLUMNS = Object.freeze({
+  created_at: 't.created_at',
+  updated_at: 't.updated_at',
+  priority: 't.priority',
+})
+const LIST_SORT_DIRECTIONS = Object.freeze({
+  asc: 'ASC',
+  desc: 'DESC',
+})
 
 const PATCH_COLUMNS = Object.freeze({
   title: 'title',
   description: 'description',
   category: 'category',
-  priority: 'priority',
-  status: 'status',
 })
 
 function isAdmin(user) {
@@ -23,7 +32,7 @@ function notFoundError() {
 }
 
 export async function createTicket(user, input) {
-  const ticket = await withTransaction(async (client) => {
+  return withTransaction(async (client) => {
     const result = await client.query(
       `INSERT INTO tickets (user_id, title, description, category, priority)
        VALUES ($1, $2, $3, $4, $5)
@@ -31,61 +40,92 @@ export async function createTicket(user, input) {
       [user.id, input.title, input.description, input.category, input.priority],
     )
 
-    return result.rows[0]
-  })
+    const ticket = result.rows[0]
+    await emitTicketEvent(ticketEventTypes.CREATED, {
+      transactionClient: client,
+      ticketId: ticket.id,
+      actorId: user.id,
+      metadata: {
+        title: ticket.title,
+        category: ticket.category,
+        priority: ticket.priority,
+      },
+    })
 
-  await emitTicketEvent(ticketEventTypes.CREATED, {
-    ticketId: ticket.id,
-    actorId: user.id,
-    metadata: {
-      title: ticket.title,
-      category: ticket.category,
-      priority: ticket.priority,
-    },
+    return ticket
   })
-
-  return ticket
 }
 
-export async function listTickets(user, filters) {
+export async function listTickets(
+  user,
+  filters,
+  { includeCreator = false, sortBy = 'created_at', sortOrder = 'desc' } = {},
+) {
   const values = []
   const conditions = []
 
   if (!isAdmin(user)) {
     values.push(user.id)
-    conditions.push(`user_id = $${values.length}`)
+    conditions.push(`t.user_id = $${values.length}`)
   }
 
   if (filters.status) {
     values.push(filters.status)
-    conditions.push(`status = $${values.length}`)
+    conditions.push(`t.status = $${values.length}`)
   }
 
   if (filters.priority) {
     values.push(filters.priority)
-    conditions.push(`priority = $${values.length}`)
+    conditions.push(`t.priority = $${values.length}`)
+  }
+
+  if (filters.category) {
+    values.push(filters.category)
+    conditions.push(`t.category = $${values.length}`)
   }
 
   if (filters.search) {
     values.push(`%${filters.search}%`)
-    conditions.push(`title ILIKE $${values.length}`)
+    conditions.push(
+      `(t.title ILIKE $${values.length} OR t.description ILIKE $${values.length})`,
+    )
+  }
+
+  const sortColumnKey = includeCreator ? sortBy : 'created_at'
+  const sortDirectionKey = includeCreator ? sortOrder : 'desc'
+  const sortColumn = Object.hasOwn(LIST_SORT_COLUMNS, sortColumnKey)
+    ? LIST_SORT_COLUMNS[sortColumnKey]
+    : null
+  const sortDirection = Object.hasOwn(
+    LIST_SORT_DIRECTIONS,
+    sortDirectionKey,
+  )
+    ? LIST_SORT_DIRECTIONS[sortDirectionKey]
+    : null
+  if (!sortColumn || !sortDirection) {
+    throw new AppError(400, 'Invalid sort field or direction')
   }
 
   const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
   const countResult = await pool.query(
     `SELECT COUNT(*)::int AS total
-     FROM tickets
+     FROM tickets t
      ${whereClause}`,
     values,
   )
   const total = countResult.rows[0].total
   const offset = (filters.page - 1) * filters.limit
   const listValues = [...values, filters.limit, offset]
+  const creatorColumns = includeCreator
+    ? ', u.name AS creator_name, u.email AS creator_email'
+    : ''
+  const creatorJoin = includeCreator ? 'JOIN users u ON u.id = t.user_id' : ''
   const result = await pool.query(
-    `SELECT ${TICKET_COLUMNS}
-     FROM tickets
+    `SELECT ${LIST_TICKET_COLUMNS}${creatorColumns}
+     FROM tickets t
+     ${creatorJoin}
      ${whereClause}
-     ORDER BY created_at DESC, id DESC
+     ORDER BY ${sortColumn} ${sortDirection}, t.id DESC
      LIMIT $${listValues.length - 1}
      OFFSET $${listValues.length}`,
     listValues,
@@ -125,7 +165,7 @@ export async function getTicket(user, ticketId) {
 }
 
 export async function updateTicket(user, ticketId, changes) {
-  const update = await withTransaction(async (client) => {
+  return withTransaction(async (client) => {
     const existingResult = isAdmin(user)
       ? await client.query(
           `SELECT ${TICKET_COLUMNS}
@@ -156,7 +196,7 @@ export async function updateTicket(user, ticketId, changes) {
     )
 
     if (changedFields.length === 0) {
-      return { ticket: existingTicket, events: [] }
+      return existingTicket
     }
 
     const values = []
@@ -186,69 +226,51 @@ export async function updateTicket(user, ticketId, changes) {
     }
 
     const updatedTicket = result.rows[0]
-    const statusChange = changedFields.find(([field]) => field === 'status')
-    const otherChangedFields = changedFields
-      .filter(([field]) => field !== 'status')
-      .map(([field]) => field)
-    const events = []
-
-    if (statusChange) {
-      events.push({
-        name: ticketEventTypes.STATUS_CHANGED,
-        metadata: { from: existingTicket.status, to: updatedTicket.status },
-      })
-
-      if (updatedTicket.status === 'resolved') {
-        events.push({
-          name: ticketEventTypes.RESOLVED,
-          metadata: { status: updatedTicket.status },
-        })
-      }
-    }
-
-    if (otherChangedFields.length > 0) {
-      events.push({
-        name: ticketEventTypes.UPDATED,
-        metadata: { changedFields: otherChangedFields },
-      })
-    }
-
-    return { ticket: updatedTicket, events }
-  })
-
-  for (const event of update.events) {
-    await emitTicketEvent(event.name, {
+    await emitTicketEvent(ticketEventTypes.UPDATED, {
+      transactionClient: client,
       ticketId,
       actorId: user.id,
-      metadata: event.metadata,
+      metadata: { changedFields: changedFields.map(([field]) => field) },
     })
-  }
 
-  return update.ticket
+    return updatedTicket
+  })
 }
 
 export async function deleteTicket(user, ticketId) {
   return withTransaction(async (client) => {
-    const existingResult = await client.query(
-      `SELECT status
-       FROM tickets
-       WHERE id = $1 AND user_id = $2
-       FOR UPDATE`,
-      [ticketId, user.id],
-    )
+    const existingResult = isAdmin(user)
+      ? await client.query(
+          `SELECT status
+           FROM tickets
+           WHERE id = $1
+           FOR UPDATE`,
+          [ticketId],
+        )
+      : await client.query(
+          `SELECT status
+           FROM tickets
+           WHERE id = $1 AND user_id = $2
+           FOR UPDATE`,
+          [ticketId, user.id],
+        )
 
     if (existingResult.rowCount === 0) {
       throw notFoundError()
     }
 
-    if (existingResult.rows[0].status !== 'open') {
+    if (!isAdmin(user) && existingResult.rows[0].status !== 'open') {
       throw new AppError(409, 'Only open tickets can be deleted by their owner')
     }
 
-    await client.query(
-      `DELETE FROM tickets
-       WHERE id = $1 AND user_id = $2 AND status = 'open'`,
-      [ticketId, user.id],
-    )
+    if (isAdmin(user)) {
+      await client.query('DELETE FROM tickets WHERE id = $1', [ticketId])
+    } else {
+      await client.query(
+        `DELETE FROM tickets
+         WHERE id = $1 AND user_id = $2 AND status = 'open'`,
+        [ticketId, user.id],
+      )
+    }
   })
 }

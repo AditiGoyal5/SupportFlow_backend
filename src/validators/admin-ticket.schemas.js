@@ -1,5 +1,16 @@
 import { z } from 'zod'
-import { ticketPriorities, ticketStatuses } from './ticket.schemas.js'
+import {
+  ticketListQuerySchema,
+  ticketPriorities,
+  ticketStatuses,
+} from './ticket.schemas.js'
+
+export const adminTicketListQuerySchema = ticketListQuerySchema
+  .extend({
+    sortBy: z.enum(['created_at', 'updated_at', 'priority']).default('created_at'),
+    sortOrder: z.enum(['asc', 'desc']).default('desc'),
+  })
+  .strict()
 
 export const updateTicketStatusSchema = z
   .object({
