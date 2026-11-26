@@ -8,6 +8,7 @@ export const ticketEventTypes = Object.freeze({
   STATUS_CHANGED: 'ticket.status_changed',
   RESOLVED: 'ticket.resolved',
   COMMENT_ADDED: 'comment.added',
+  ASSIGNED: 'ticket.assigned',
 })
 
 const ticketEventEmitter = new EventEmitter()

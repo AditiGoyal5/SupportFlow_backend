@@ -4,9 +4,16 @@ import { emitTicketEvent, ticketEventTypes } from '../events/ticket-events.js'
 import { pool } from '../config/db.js'
 
 const TICKET_COLUMNS =
-  'id, user_id, title, description, category, priority, status, created_at, updated_at'
+  'id, created_by, created_by AS user_id, assigned_to, title, description, category, priority, status, created_at, updated_at'
 const LIST_TICKET_COLUMNS =
-  't.id, t.user_id, t.title, t.description, t.category, t.priority, t.status, t.created_at, t.updated_at'
+  't.id, t.created_by, t.created_by AS user_id, t.assigned_to, t.title, t.description, t.category, t.priority, t.status, t.created_at, t.updated_at'
+const TICKET_DETAILS_SELECT = `SELECT ${LIST_TICKET_COLUMNS},
+       creator.name AS creator_name,
+       assignee.name AS assignee_name,
+       assignee.role AS assignee_role
+     FROM tickets t
+     LEFT JOIN users creator ON creator.id = t.created_by
+     LEFT JOIN users assignee ON assignee.id = t.assigned_to`
 const LIST_SORT_COLUMNS = Object.freeze({
   created_at: 't.created_at',
   updated_at: 't.updated_at',
@@ -31,16 +38,26 @@ function notFoundError() {
   return new AppError(404, 'Ticket not found')
 }
 
+export async function getTicketRecord(database, ticketId) {
+  const result = await database.query(
+    `${TICKET_DETAILS_SELECT}
+     WHERE t.id = $1`,
+    [ticketId],
+  )
+
+  return result.rows[0] ?? null
+}
+
 export async function createTicket(user, input) {
   return withTransaction(async (client) => {
     const result = await client.query(
-      `INSERT INTO tickets (user_id, title, description, category, priority)
+      `INSERT INTO tickets (created_by, title, description, category, priority)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING ${TICKET_COLUMNS}`,
       [user.id, input.title, input.description, input.category, input.priority],
     )
 
-    const ticket = result.rows[0]
+    const ticket = await getTicketRecord(client, result.rows[0].id)
     await emitTicketEvent(ticketEventTypes.CREATED, {
       transactionClient: client,
       ticketId: ticket.id,
@@ -66,7 +83,9 @@ export async function listTickets(
 
   if (!isAdmin(user)) {
     values.push(user.id)
-    conditions.push(`t.user_id = $${values.length}`)
+    conditions.push(
+      `(t.created_by = $${values.length} OR t.assigned_to = $${values.length})`,
+    )
   }
 
   if (filters.status) {
@@ -117,13 +136,18 @@ export async function listTickets(
   const offset = (filters.page - 1) * filters.limit
   const listValues = [...values, filters.limit, offset]
   const creatorColumns = includeCreator
-    ? ', u.name AS creator_name, u.email AS creator_email'
+    ? ', creator.name AS creator_name, creator.email AS creator_email'
     : ''
-  const creatorJoin = includeCreator ? 'JOIN users u ON u.id = t.user_id' : ''
+  const creatorJoin = includeCreator
+    ? 'LEFT JOIN users creator ON creator.id = t.created_by'
+    : ''
   const result = await pool.query(
-    `SELECT ${LIST_TICKET_COLUMNS}${creatorColumns}
+    `SELECT ${LIST_TICKET_COLUMNS},
+            assignee.name AS assignee_name,
+            assignee.role AS assignee_role${creatorColumns}
      FROM tickets t
      ${creatorJoin}
+     LEFT JOIN users assignee ON assignee.id = t.assigned_to
      ${whereClause}
      ORDER BY ${sortColumn} ${sortDirection}, t.id DESC
      LIMIT $${listValues.length - 1}
@@ -145,15 +169,13 @@ export async function listTickets(
 export async function getTicket(user, ticketId) {
   const result = isAdmin(user)
     ? await pool.query(
-        `SELECT ${TICKET_COLUMNS}
-         FROM tickets
-         WHERE id = $1`,
+        `${TICKET_DETAILS_SELECT}
+         WHERE t.id = $1`,
         [ticketId],
       )
     : await pool.query(
-        `SELECT ${TICKET_COLUMNS}
-         FROM tickets
-         WHERE id = $1 AND user_id = $2`,
+        `${TICKET_DETAILS_SELECT}
+         WHERE t.id = $1 AND (t.created_by = $2 OR t.assigned_to = $2)`,
         [ticketId, user.id],
       )
 
@@ -162,6 +184,100 @@ export async function getTicket(user, ticketId) {
   }
 
   return result.rows[0]
+}
+
+export async function listAssignableUsers(user, ticketId) {
+  const ticketResult = isAdmin(user)
+    ? await pool.query('SELECT id FROM tickets WHERE id = $1', [ticketId])
+    : await pool.query(
+        `SELECT id
+         FROM tickets
+         WHERE id = $1 AND assigned_to = $2`,
+        [ticketId, user.id],
+      )
+
+  if (ticketResult.rowCount === 0) {
+    throw notFoundError()
+  }
+
+  const result = await pool.query(
+    `SELECT id, name, role
+     FROM users
+     ORDER BY name, id`,
+  )
+
+  return result.rows
+}
+
+export async function assignTicket(user, ticketId, assignedTo) {
+  return withTransaction(async (client) => {
+    const existingResult = isAdmin(user)
+      ? await client.query(
+          `SELECT id, assigned_to
+           FROM tickets
+           WHERE id = $1
+           FOR UPDATE`,
+          [ticketId],
+        )
+      : await client.query(
+          `SELECT id, assigned_to
+           FROM tickets
+           WHERE id = $1 AND assigned_to = $2
+           FOR UPDATE`,
+          [ticketId, user.id],
+        )
+
+    if (existingResult.rowCount === 0) {
+      throw notFoundError()
+    }
+
+    if (assignedTo === null && !isAdmin(user)) {
+      throw new AppError(403, 'Only admins can unassign tickets')
+    }
+
+    const existingTicket = existingResult.rows[0]
+    if (existingTicket.assigned_to === assignedTo) {
+      return getTicketRecord(client, ticketId)
+    }
+
+    const previousAssigneeResult = existingTicket.assigned_to
+      ? await client.query(
+          'SELECT name FROM users WHERE id = $1',
+          [existingTicket.assigned_to],
+        )
+      : null
+    const newAssigneeResult = assignedTo
+      ? await client.query(
+          'SELECT name FROM users WHERE id = $1',
+          [assignedTo],
+        )
+      : null
+
+    if (assignedTo && newAssigneeResult.rowCount === 0) {
+      throw new AppError(404, 'Assignee not found')
+    }
+
+    await client.query(
+      `UPDATE tickets
+       SET assigned_to = $1, updated_at = NOW()
+       WHERE id = $2`,
+      [assignedTo, ticketId],
+    )
+
+    await emitTicketEvent(ticketEventTypes.ASSIGNED, {
+      transactionClient: client,
+      ticketId,
+      actorId: user.id,
+      metadata: {
+        previousAssignee: existingTicket.assigned_to,
+        previousAssigneeName: previousAssigneeResult?.rows[0]?.name ?? null,
+        newAssignee: assignedTo,
+        newAssigneeName: newAssigneeResult?.rows[0]?.name ?? null,
+      },
+    })
+
+    return getTicketRecord(client, ticketId)
+  })
 }
 
 export async function updateTicket(user, ticketId, changes) {
@@ -177,7 +293,7 @@ export async function updateTicket(user, ticketId, changes) {
       : await client.query(
           `SELECT ${TICKET_COLUMNS}
            FROM tickets
-           WHERE id = $1 AND user_id = $2
+           WHERE id = $1 AND created_by = $2
            FOR UPDATE`,
           [ticketId, user.id],
         )
@@ -196,7 +312,7 @@ export async function updateTicket(user, ticketId, changes) {
     )
 
     if (changedFields.length === 0) {
-      return existingTicket
+      return getTicketRecord(client, ticketId)
     }
 
     const values = []
@@ -210,7 +326,7 @@ export async function updateTicket(user, ticketId, changes) {
     let whereClause = `id = $${values.length}`
     if (!isAdmin(user)) {
       values.push(user.id)
-      whereClause += ` AND user_id = $${values.length} AND status = 'open'`
+      whereClause += ` AND created_by = $${values.length} AND status = 'open'`
     }
 
     const result = await client.query(
@@ -233,7 +349,7 @@ export async function updateTicket(user, ticketId, changes) {
       metadata: { changedFields: changedFields.map(([field]) => field) },
     })
 
-    return updatedTicket
+    return getTicketRecord(client, updatedTicket.id)
   })
 }
 
@@ -250,7 +366,7 @@ export async function deleteTicket(user, ticketId) {
       : await client.query(
           `SELECT status
            FROM tickets
-           WHERE id = $1 AND user_id = $2
+           WHERE id = $1 AND created_by = $2
            FOR UPDATE`,
           [ticketId, user.id],
         )
@@ -268,7 +384,7 @@ export async function deleteTicket(user, ticketId) {
     } else {
       await client.query(
         `DELETE FROM tickets
-         WHERE id = $1 AND user_id = $2 AND status = 'open'`,
+         WHERE id = $1 AND created_by = $2 AND status = 'open'`,
         [ticketId, user.id],
       )
     }

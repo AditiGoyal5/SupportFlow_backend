@@ -37,7 +37,7 @@ export async function createTicketComment(user, ticketId, content) {
         : await client.query(
             `SELECT id
              FROM tickets
-             WHERE id = $1 AND user_id = $2
+             WHERE id = $1 AND (created_by = $2 OR assigned_to = $2)
              FOR UPDATE`,
             [ticketId, user.id],
           )

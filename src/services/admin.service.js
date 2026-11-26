@@ -2,10 +2,10 @@ import AppError from '../utils/app-error.js'
 import withTransaction from '../utils/with-transaction.js'
 import { emitTicketEvent, ticketEventTypes } from '../events/ticket-events.js'
 import { pool } from '../config/db.js'
-import { listTickets } from './ticket.service.js'
+import { getTicketRecord, listTickets } from './ticket.service.js'
 
 const TICKET_COLUMNS =
-  'id, user_id, title, description, category, priority, status, created_at, updated_at'
+  'id, created_by, created_by AS user_id, assigned_to, title, description, category, priority, status, created_at, updated_at'
 const ADMIN_TICKET_COLUMNS = Object.freeze({
   status: 'status',
   priority: 'priority',
@@ -43,7 +43,7 @@ async function updateManagedTicketField(ticketId, field, actor, value) {
 
     const existingTicket = existingResult.rows[0]
     if (existingTicket[field] === value) {
-      return existingTicket
+      return getTicketRecord(client, ticketId)
     }
 
     const updatedResult = await client.query(
@@ -88,7 +88,7 @@ async function updateManagedTicketField(ticketId, field, actor, value) {
       })
     }
 
-    return updatedTicket
+    return getTicketRecord(client, updatedTicket.id)
   })
 }
 

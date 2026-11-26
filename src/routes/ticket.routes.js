@@ -1,7 +1,9 @@
 import { Router } from 'express'
 import {
   create,
+  assign,
   getById,
+  getAssignableUsers,
   list,
   patch,
   remove,
@@ -22,6 +24,7 @@ import {
   ticketListQuerySchema,
   userTicketPatchSchema,
 } from '../validators/ticket.schemas.js'
+import { assignTicketSchema } from '../validators/ticket-assignment.schemas.js'
 
 const ticketRouter = Router()
 
@@ -37,6 +40,12 @@ ticketRouter.post(
   createComment,
 )
 ticketRouter.get('/:id/activity', listActivity)
+ticketRouter.get('/:id/assignable-users', getAssignableUsers)
+ticketRouter.patch(
+  '/:id/assign',
+  validateBody(assignTicketSchema),
+  assign,
+)
 ticketRouter.get('/:id', getById)
 ticketRouter.patch(
   '/:id',
