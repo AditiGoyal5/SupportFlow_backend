@@ -4,6 +4,8 @@ import {
   listTickets,
   patchTicketPriority,
   patchTicketStatus,
+  listUsers,
+  patchUserRole,
 } from '../controllers/admin.controller.js'
 import authenticate from '../middleware/authenticate.js'
 import authorizeAdmin from '../middleware/authorize-admin.js'
@@ -14,6 +16,7 @@ import {
   adminTicketListQuerySchema,
   updateTicketPrioritySchema,
   updateTicketStatusSchema,
+  updateUserRoleSchema,
 } from '../validators/admin-ticket.schemas.js'
 
 const adminRouter = Router()
@@ -37,5 +40,11 @@ adminRouter.patch(
   patchTicketPriority,
 )
 adminRouter.get('/dashboard/stats', dashboardStats)
+adminRouter.get('/users', listUsers)
+adminRouter.patch(
+  '/users/:id/role',
+  validateBody(updateUserRoleSchema),
+  patchUserRole,
+)
 
 export default adminRouter

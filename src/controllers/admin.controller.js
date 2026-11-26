@@ -1,8 +1,10 @@
 import {
   getDashboardStats,
   listAdminTickets,
+  listAdminUsers,
   updateTicketPriority,
   updateTicketStatus,
+  updateUserRole,
 } from '../services/admin.service.js'
 
 export async function listTickets(req, res) {
@@ -31,4 +33,14 @@ export async function patchTicketPriority(req, res) {
 export async function dashboardStats(_req, res) {
   const stats = await getDashboardStats()
   res.status(200).json({ stats })
+}
+
+export async function listUsers(_req, res) {
+  const users = await listAdminUsers()
+  res.status(200).json({ users })
+}
+
+export async function patchUserRole(req, res) {
+  const user = await updateUserRole(req.params.id, req.user.id, req.body.role)
+  res.status(200).json({ user })
 }

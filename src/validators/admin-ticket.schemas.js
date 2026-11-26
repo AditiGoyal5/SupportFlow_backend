@@ -23,3 +23,9 @@ export const updateTicketPrioritySchema = z
     priority: z.enum(ticketPriorities),
   })
   .strict()
+
+export const updateUserRoleSchema = z
+  .object({
+    role: z.enum(['user', 'admin']),
+  })
+  .strict()
